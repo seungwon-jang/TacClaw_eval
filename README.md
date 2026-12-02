@@ -16,6 +16,53 @@ python -m pip install -r requirements.txt
 
 직결 설정에서 보드 주소는 `192.168.127.10`입니다. 현재 보드 설정은 eval PC의 직결 인터페이스 주소로 `192.168.127.20/24`를 사용합니다. 다른 PC를 같은 보드에 붙이면 보드에 등록된 허용 주소와 맞춰 주세요. 세 포트는 각각 별도 TCP 연결입니다.
 
+### Eval PC 고정 IP 자동 설정 (Ubuntu / NetworkManager)
+
+그리퍼와 직결하는 **전용 LAN 포트**에 고정 IP 프로파일을 한 번만 등록합니다. 이후 PC 재부팅이나 그리퍼 전원 재시작으로 링크가 끊겼다가 복구되면 NetworkManager가 자동으로 `192.168.127.20/24`를 적용합니다.
+
+1. 그리퍼의 LAN 케이블(또는 USB LAN 어댑터)을 연결한 뒤 인터페이스 이름을 확인합니다.
+
+   ```bash
+   nmcli device status
+   ip -br link
+   ```
+
+2. 아래 `IFACE`를 실제 그리퍼 전용 인터페이스 이름으로 변경하고 프로파일을 생성합니다. **인터넷이나 FR3에 사용하는 LAN 포트에는 적용하지 않습니다.** PC마다 인터페이스 이름이 다를 수 있습니다.
+
+   ```bash
+   IFACE=enx123456789abc  # 예시: 실제 그리퍼 전용 LAN 인터페이스로 변경
+   sudo nmcli connection add type ethernet ifname "$IFACE" con-name tacclaw-direct \
+     ipv4.method manual ipv4.addresses 192.168.127.20/24 \
+     ipv4.never-default yes ipv6.method disabled \
+     connection.autoconnect yes connection.autoconnect-priority 100
+   sudo nmcli connection up tacclaw-direct
+   ```
+
+   - `ipv4.never-default yes`: 그리퍼 전용 LAN을 인터넷 기본 경로로 사용하지 않습니다. 게이트웨이와 DNS는 설정하지 않습니다.
+   - `connection.autoconnect yes`: 부팅 및 케이블 재연결 시 자동 활성화합니다. 우선순위 `100`으로 같은 포트의 일반 DHCP 프로파일보다 우선 연결하도록 합니다.
+   - 이미 `tacclaw-direct` 프로파일을 생성했다면 중복 생성하지 말고 아래 명령으로 설정을 갱신합니다(`IFACE`는 위와 동일하게 지정).
+
+   ```bash
+   sudo nmcli connection modify tacclaw-direct connection.interface-name "$IFACE" \
+     ipv4.method manual ipv4.addresses 192.168.127.20/24 \
+     ipv4.gateway "" ipv4.dns "" ipv4.never-default yes ipv6.method disabled \
+     connection.autoconnect yes connection.autoconnect-priority 100
+   sudo nmcli connection up tacclaw-direct
+   ```
+
+3. 고정 IP와 연결 경로를 확인합니다. `ip route get` 출력에서 `dev`가 그리퍼 전용 인터페이스, `src`가 `192.168.127.20`인지 확인합니다.
+
+   ```bash
+   nmcli -f connection.autoconnect,connection.autoconnect-priority,ipv4.method,ipv4.addresses,ipv4.never-default connection show tacclaw-direct
+   ip -br -4 address
+   ip route get 192.168.127.10
+   ping -c 3 192.168.127.10
+   ```
+
+PC 또는 그리퍼 재부팅 후 IP가 자동으로 복구되지 않는다면 전용 포트의 링크와 프로파일을 확인하고 `sudo nmcli connection up tacclaw-direct`를 실행합니다. 같은 네트워크에 동시에 접속하는 두 PC에 동일한 `192.168.127.20` 주소를 지정하지 마세요.
+
+### 센서 수신 확인
+
 | 센서 | 포트 | 페이로드 |
 | --- | ---: | --- |
 | `camera` | `50090` | 어안 JPEG |
