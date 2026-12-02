@@ -1,6 +1,6 @@
 # TacClaw Eval
 
-외부 eval PC에서 DM-TacClaw의 어안 카메라와 좌우 촉각을 받는 Python 수신기입니다. 보드의 독립 센서 스트림 서비스를 먼저 실행하세요.
+외부 eval PC에서 DM-TacClaw의 어안 카메라와 좌우 촉각을 받는 Python 수신기입니다. 보드의 독립 센서 스트림 서비스는 아래 자동 시작 설정이 적용되어 있으면 전원을 켤 때 자동으로 실행됩니다.
 
 ## 설치와 연결 확인
 
@@ -30,37 +30,57 @@ python tacclaw_exposure.py read-sensor right --count 10
 
 세 스트림의 동시 수신을 확인하려면 각 명령을 별도 터미널에서 실행하세요. 촉각 연결 직후 SDK가 기준 프레임을 준비하는 동안 패드에 하중을 가하지 마세요. 보드에서 같은 카메라를 사용하는 다른 녹화나 미리보기는 수신 전에 종료하세요.
 
-## 보드 재부팅 후 스트림 서비스 다시 시작
+## 보드 전원 켜면 스트림 자동 시작
 
-이미 스트림 프로그램을 설치한 TacClaw 보드에서는 전원을 껐다 켜도 `/opt/dataclaw/tacclaw-exposure`의 프로그램은 남습니다. 단, 현재 서비스는 `systemd-run`으로 시작한 임시 서비스이므로 재부팅 후 자동으로 실행되지 않습니다.
+기존 TacClaw 보드에는 `/opt/dataclaw/tacclaw-exposure`에 설치된 프로그램을 사용하도록 영구 systemd 서비스를 등록했습니다. 전원을 켜면 카메라와 좌우 촉각 서비스가 자동으로 시작되고 eval PC 접속을 기다립니다. 프로그램 재설치, 제조사 USB, 매번 SSH 접속은 필요하지 않습니다. 오류로 서비스 프로세스가 종료되면 3초 후 자동으로 재시작합니다.
 
-1. eval PC의 직결 네트워크 주소를 `192.168.127.20/24`로 설정하고 보드의 전원과 랜선을 연결합니다.
-2. eval PC에서 아래 명령으로 보드에 접속합니다. 보드 관리용 SSH 인증 정보를 사용합니다.
+### 처음 설정하거나 자동 시작 설정을 복구하는 방법
+
+이 절은 보드용 프로그램(`tacclaw_exposure.py`, `tacclaw_camv.py`, 컴파일된 `tacclaw_v4l2_capture`)이 `/opt/dataclaw/tacclaw-exposure`에 이미 설치되어 있고 보드에 `cftc` 계정이 있는 경우에 적용됩니다. 다른 보드나 초기화된 보드는 먼저 보드용 프로그램을 별도로 설치해야 합니다. 기존에 설정한 보드에서는 아래 작업을 반복할 필요가 없습니다.
+
+1. eval PC에서 저장소를 최신 상태로 만든 뒤, 서비스 파일을 보드로 복사하고 보드 관리용 SSH 인증 정보로 접속합니다. 직결 인터페이스 주소는 `192.168.127.20/24`입니다.
 
    ```bash
+   git pull
+   scp board/dataclaw-tacclaw@.service root@192.168.127.10:/tmp/dataclaw-tacclaw@.service
    ssh root@192.168.127.10
    ```
 
-3. **보드의 SSH 터미널**에서 세 스트림 서비스를 시작합니다. 같은 센서를 사용 중인 다른 녹화나 미리보기는 먼저 종료합니다.
+2. **보드의 SSH 터미널**에서 기존 임시 서비스가 실행 중이면 종료하고, 영구 서비스를 설치·활성화합니다. 적용 전에 다른 녹화나 미리보기는 종료합니다.
 
    ```bash
    for sensor in camera left right; do
-     if ! systemctl is-active --quiet "dataclaw-tacclaw-$sensor.service"; then
-       systemd-run --unit="dataclaw-tacclaw-$sensor" --uid=cftc --collect \
-         /usr/bin/python3 -B -u /opt/dataclaw/tacclaw-exposure/tacclaw_exposure.py serve-sensor "$sensor"
+     if systemctl is-active --quiet "dataclaw-tacclaw-$sensor.service"; then
+       systemctl stop "dataclaw-tacclaw-$sensor.service"
      fi
    done
+   install -m 0644 /tmp/dataclaw-tacclaw@.service /etc/systemd/system/dataclaw-tacclaw@.service
+   systemd-analyze verify /etc/systemd/system/dataclaw-tacclaw@.service
+   systemctl daemon-reload
+   systemctl enable --now dataclaw-tacclaw@{camera,left,right}.service
    ```
 
-4. 보드에서 서비스 상태를 확인합니다. 세 서비스 모두 `active`여야 합니다.
+3. 보드에서 자동 시작 등록 상태와 현재 실행 상태를 확인합니다. 각각 `enabled`와 `active`가 세 줄씩 나와야 합니다.
 
    ```bash
-   systemctl is-active dataclaw-tacclaw-{camera,left,right}.service
+   systemctl is-enabled dataclaw-tacclaw@{camera,left,right}.service
+   systemctl is-active dataclaw-tacclaw@{camera,left,right}.service
    ```
 
-5. `exit`로 SSH를 종료하고 eval PC에서 앞 절의 `read-sensor` 명령으로 각각 수신을 확인합니다. 서비스가 실행 중일 때는 다음 eval 실행마다 다시 시작할 필요가 없습니다. PC가 스트림에 접속할 때 해당 카메라를 열어 데이터를 전송합니다.
+4. `exit`로 SSH를 종료하고 eval PC에서 앞 절의 `read-sensor` 명령으로 수신을 확인합니다. 전원을 다시 켰을 때도 위 상태 확인과 수신 테스트만 하면 됩니다. 카메라는 PC가 해당 스트림에 접속한 동안 열립니다.
 
-보드 자체를 교체하거나 초기화한 경우에는 보드용 프로그램을 별도로 설치해야 합니다. 기존 보드의 정상적인 전원 재시작에는 제조사 USB나 프로그램 재설치가 필요하지 않습니다.
+### 수동 관리 (필요할 때만)
+
+보드의 SSH 터미널에서 실행합니다. 자동 시작은 기본적으로 켜진 상태로 유지합니다.
+
+```bash
+# 서비스 다시 시작 (수신 중인 eval 연결은 끊어짐)
+systemctl restart dataclaw-tacclaw@{camera,left,right}.service
+# 서비스 로그 확인
+journalctl -u 'dataclaw-tacclaw@*.service' -n 50 --no-pager
+# 자동 시작을 해제하고 서비스를 종료해야 하는 경우
+systemctl disable --now dataclaw-tacclaw@{camera,left,right}.service
+```
 
 ## Eval에서 사용
 

@@ -1,0 +1,15 @@
+[Unit]
+Description=DataClaw TacClaw %i sensor stream
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=cftc
+ExecStart=/usr/bin/python3 -B -u /opt/dataclaw/tacclaw-exposure/tacclaw_exposure.py serve-sensor %i
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
