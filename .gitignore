@@ -1,2 +1,10 @@
 .venv/
 __pycache__/
+*.local.json
+/configs/local
+/data
+/checkpoints
+/runs
+checkpoints/
+captures/
+runs/

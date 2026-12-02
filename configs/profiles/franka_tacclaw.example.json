@@ -1,0 +1,48 @@
+{
+  "sensors": {
+    "host": "192.168.127.10",
+    "connect_timeout": 0.5,
+    "read_timeout": 0.4,
+    "max_skew_ms": 40.0
+  },
+  "franka": {
+    "host": "192.168.1.14",
+    "port": 50100,
+    "poll_s": 0.01,
+    "stale_s": 0.3,
+    "max_transport_delay_s": 0.05
+  },
+  "gripper": {
+    "server_address": "192.168.127.10:55551",
+    "poll_s": 0.02,
+    "stale_s": 0.5,
+    "timeout_s": 0.5,
+    "startup_timeout_s": 3.0,
+    "width_calibration": null
+  },
+  "policy": {
+    "manifest": null,
+    "parity_fixture": null,
+    "uri": "ws://127.0.0.1:8000",
+    "timeout_s": 2.0,
+    "warmup_timeout_s": 30.0,
+    "local": null
+  },
+  "motion": {
+    "desk_ee_verified": false,
+    "native_home_enabled": false,
+    "home_joints": [0.0, -0.785398, 0.0, -2.356194, 0.0, 1.570796, 0.785398]
+  },
+  "timing": {
+    "max_sensor_age_s": 0.18,
+    "max_sync_error_s": 0.10,
+    "max_state_skew_s": 0.10,
+    "max_result_age_s": 0.30,
+    "max_command_late_s": 0.025,
+    "command_watchdog_s": 0.35,
+    "home_timeout_s": 8.0,
+    "scheduler_poll_s": 0.005
+  },
+  "cpus": {},
+  "ui_hz": 12
+}
