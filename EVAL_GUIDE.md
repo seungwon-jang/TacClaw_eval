@@ -92,6 +92,38 @@ cp -n configs/profiles/franka_tacclaw.example.json configs/local/franka_tacclaw.
 - 실기에서는 Desk EE, 툴 하중/무게중심, 작업대와 팔 베이스 좌표, 작업 높이와 간섭을 확인한다. `motion`의 `desk_ee_verified`에 결과를 표시하고 `xyz_min`, `xyz_max` (m), `max_linear_m_s`, `max_angular_rad_s`, `width_min_m`, `width_max_m`, `max_width_m_s`를 실측·시험 조건에 맞게 추가한다. 소프트웨어 폭 변화율과 SDK 하드웨어 속도 설정은 적용 위치가 다르다. 실기 Home은 확인한 NUC 내장 목표에 `home_joints`가 일치할 때 `native_home_enabled`로 활성화한다. Home 관절 궤적에는 정책의 Cartesian 경계가 적용되지 않는다.
 - 보정과 정책 manifest·NPZ 설정을 마친 후 `--mode live --enable-motion --config configs/local/franka_tacclaw.json`으로 화면을 열 수 있다. 이 명령은 장치에 접속한다. 모션은 화면에서 Start 또는 Home을 확인한 뒤 시작한다.
 
+## 실제 측정 시각 기준 30 Hz 관측 (읽기 전용)
+
+기존 `observe`/`live` 실행의 제어 경로와 별도로, `tacclaw_eval.sync_observe`는 보드의 monotonic 시각을 PC monotonic으로 변환하고 RGB, 좌우 촉각, 신규 모터 SDK 위치 응답을 고정 30 Hz 시간축에서 선택한다. 원본 타임스탬프·시계·수신 시각·변환 시각·불확실성과 누락을 보존한다. 각 센서 주기를 인위적으로 30 Hz로 제한하지 않는다.
+
+기존 TacClaw 보드에 `dataclaw-clock.service`를 별도로 설치했다. 포트 `50103`은 시계 교환 전용이며 다른 스트림 서비스나 시스템 시계를 변경하지 않는다. 다른 보드에 같은 설정을 설치하려면 eval PC에서 다음을 실행한다(보드 관리용 SSH 인증 사용).
+
+```bash
+scp board/clock_server.py board/dataclaw-clock.service root@192.168.127.10:/tmp/
+ssh root@192.168.127.10
+install -m 0644 /tmp/clock_server.py /opt/dataclaw/tacclaw-exposure/clock_server.py
+install -m 0644 /tmp/dataclaw-clock.service /etc/systemd/system/dataclaw-clock.service
+systemctl daemon-reload
+systemctl enable --now dataclaw-clock.service
+systemctl is-active dataclaw-clock.service
+```
+
+신규 제조사 `gripper` 패키지(내부 코드가 변경된 1.0.0)를 별도 로컬 폴더에 준비한다. 기존 장치 SDK는 그대로 유지하며, `grip_init()`과 운동·토크 명령을 호출하지 않는다. 평가 Python에 신규 SDK가 요구하는 `grpcio>=1.75.1`, `protobuf>=6.32.1`이 있어야 한다. 아래 예시는 현재 PC의 로컬 경로다.
+
+```bash
+.venv-eval/bin/python -m tacclaw_eval.sync_observe \
+  --sdk-path configs/local/vendor-sdk --seconds 10 \
+  --output "runs/sync-observe-$(date +%Y%m%d-%H%M%S).jsonl"
+```
+
+기본 관측 생성은 고정 30 Hz 기준보다 100 ms 늦게 실행되며 기준 시각 이후의 측정은 사용하지 않는다. 최대 샘플 나이는 50 ms, 허용 변환 불확실성은 5 ms다. 시간 교환은 약 10 Hz로 반복하고 최근 저 RTT 샘플과 200 ppm 드리프트 가정으로 변환 오차를 추정한다. 보드 재부팅, 벽시계 급변, 만료된 시계 추정, 누락을 수신 시각으로 대체하지 않는다. 실행 로그는 메타데이터만 저장하며 `GridObservation.samples`에는 선택한 실제 데이터 객체가 들어 있다.
+
+- **센서:** `exposure_ns`는 보드 monotonic 노출 시작 시각이다.
+- **모터:** `device_timestamp`는 검증된 CAN 수신 시각 근사(보드 wall-clock ms)이다. 알려진 서버/커널 시각 차이에 2 ms 여유를 추가한다. 모터 내부 엔코더 채취 순간까지 보증하지 않는다. 영점 탐색을 하지 않아 물리 위치는 raw count로만 나타난다.
+- **FR3:** NUC가 보고한 원본 시각은 `ArmState.source_timestamp_ns`에 보존한다. 측정 시각의 의미·NUC-PC 시계 변환·TCP 보정은 아직 실기 검증되지 않았으므로 공통 시각에 임의로 연결하지 않는다. 폭 보정과 FR3 검증 전에는 `policy_ready=false`이며 정책이나 모션을 시작하지 않는다.
+
+실측 10초에 300/300개의 RGB·좌우 촉각·모터 관측을 만들었다. 변환 불확실성 p95는 영상·촉각 약 0.26 ms, 모터 CAN 수신 근사 약 2.26 ms였다. 이는 실제 센서 관측 시각 차이(p95 약 24.59 ms)와 별개다. 이 임시 관측 지연을 제어 지연으로 승인한 것은 아니다.
+
 ## 지연과 스레드 배치
 
 NUC는 Franka 실시간 제어를 담당한다. 평가 PC는 센서별 수신·JPEG/LZ4 처리, 상태와 명령, 정책 I/O, UI와 스케줄러를 분리한다. RGB를 기준으로 같은 부팅 ID의 가까운 촉각을 골라 계측 시점 편차를 제한한다. 스케줄러는 이전 실행 세대와 만료된 행동을 폐기한다. 장치 작업자는 발행 직전에 세대, 상태와 한계를 재확인한다. 센서와 장치의 bounded buffer는 최신 데이터에 우선권을 주고, UI는 기본 12 Hz에서 독립 갱신한다.

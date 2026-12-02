@@ -162,6 +162,10 @@ journalctl -u 'dataclaw-tacclaw@*.service' -n 50 --no-pager
 systemctl disable --now dataclaw-tacclaw@{camera,left,right}.service
 ```
 
+## 공통 시각 기준 관측
+
+보드-PC 시계 교환과 고정 30 Hz 읽기 전용 관측 생성기는 [평가 콘솔 사용법](EVAL_GUIDE.md#실제-측정-시각-기준-30-hz-관측-읽기-전용)을 참고하세요. FR3·모터 폭의 시간/물리 보정 전에는 정책 실행을 허용하지 않습니다.
+
 ## Eval에서 사용
 
 ```python

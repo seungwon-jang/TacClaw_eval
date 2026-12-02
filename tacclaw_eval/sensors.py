@@ -277,6 +277,12 @@ class _SensorBuffer:
                 if sample.frame.boot_id == camera.boot_id
                 and abs(sample.frame.exposure_ns - camera.exposure_ns) <= self.max_skew_ns]
 
+    def frame_history(self):
+        """Atomic copy of the buffered source frames for timestamp-based observations."""
+        with self._lock:
+            return self._epoch, {stream: tuple(sample.frame for sample in history)
+                                 for stream, history in self._history.items()}
+
     def latest(self):
         with self._lock:
             return {stream: sample.frame for stream, sample in self._latest.items()}

@@ -106,7 +106,8 @@ class FrankaUDP:
             if (had_progress
                     and observed_offset - self._clock_offset_ns <= self._max_transport_delay_ns):
                 pose = (*matrix[:3, 3], *Rotation.from_matrix(rotation).as_rotvec())
-                result = ArmState(received_ns, pose, values[3:10], values[40], reflex, values[42])
+                result = ArmState(received_ns, pose, values[3:10], values[40], reflex, values[42],
+                                  source_timestamp_ns=round(stamp * 1e9))
         else:
             # A full receive budget cannot establish that the sampled packet
             # is near the head of a backed-up kernel queue.

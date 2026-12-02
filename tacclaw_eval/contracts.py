@@ -48,6 +48,7 @@ class ArmState:
     success_rate: float
     reflex_count: int
     mode: int
+    source_timestamp_ns: int | None = None  # NUC-reported clock; not yet synchronized
 
 
 @dataclass(frozen=True, slots=True)

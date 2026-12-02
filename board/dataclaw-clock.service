@@ -1,0 +1,15 @@
+[Unit]
+Description=DataClaw read-only board clock exchange
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=cftc
+ExecStart=/usr/bin/python3 -B -u /opt/dataclaw/tacclaw-exposure/clock_server.py
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

@@ -230,6 +230,7 @@ class DeviceTests(unittest.TestCase):
         transport.packets.extend([state_packet(10.01), state_packet(10.)])
         state = driver.read()
         self.assertAlmostEqual(state.pose6[0], .4)
+        self.assertEqual(state.source_timestamp_ns, 10_010_000_000)
         transport.packets.append(state_packet(10.01))
         self.assertIsNone(driver.read())
         transport.packets.append(state_packet(10.02, reflex=1))
