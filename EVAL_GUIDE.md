@@ -86,7 +86,7 @@ cp -n configs/profiles/franka_tacclaw.example.json configs/local/franka_tacclaw.
 .venv/bin/python -m tacclaw_eval --mode observe --config configs/local/franka_tacclaw.json
 ```
 
-- TacClaw 보드 기본 주소는 `192.168.127.10`, PC 직결 주소는 `192.168.127.20/24`다. 기존 보드 스트림의 `50090`·`50091`·`50092`로부터 각각 어안 JPEG·왼쪽 촉각·오른쪽 촉각을 읽는다. 보드 서비스와 PC의 연결은 기존 수신기 문서를 따른다. 첫 센서 기준 프레임 준비가 `read_timeout`보다 오래 걸리면 캡처 초기화 시간을 확인하고 설정값을 조정한다. [보드 수신기](README.md#설치와-연결-확인)
+- TacClaw 보드 기본 주소는 `192.168.127.10`, PC 직결 주소는 `192.168.127.20/24`다. 기존 보드 스트림의 `50090`·`50091`·`50092`로부터 각각 어안 JPEG·왼쪽 촉각·오른쪽 촉각을 읽는다. 보드 서비스와 PC의 연결은 기존 수신기 문서를 따른다. 첫 프레임에는 `startup_read_timeout` (기본 4초)을 사용하고, 이후 프레임에는 `read_timeout` (기본 0.4초)을 사용한다. 촉각의 기준 프레임 준비가 더 길면 시작 제한시간만 조정한다. [보드 수신기](README.md#설치와-연결-확인)
 - Franka NUC는 기본 `192.168.1.14:50100` RT UDP다. 센서와 팔 상태는 서로 다른 시계다. 보드 `boot_id`와 `exposure_ns`로 센서끼리 정렬한다. 팔 상태는 NUC 시각이 실제로 진행한 패킷만 받아 호스트 단조시계에 수신된 시점으로 비교한다. 현재 지연 추정은 상대 시계와 도착 시각을 기준으로 한다. 처음부터 일정한 네트워크 지연과 실제 하드웨어 캡처 지연은 별도 계측 대상이다.
 - 그리퍼에는 제조사 `dm_lingkong_grip_sdk.LingkongGrip`이 필요하다. 기본 gRPC CAN 주소 `192.168.127.10:55551`과 실제 장치를 확인한다. SDK는 장비 패키지에서 준비한다. 0–1000 raw 위치와 실측 전폭 m의 여러 쌍을 `gripper.width_calibration`에 저장한다. 보정이 없으면 raw 값까지만 표시한다. `grip_init()`은 물리적 영점 탐색이므로 시작이나 재연결에서 호출하지 않는다. 하드웨어의 토크와 속도 설정은 설치된 장비에서 별도로 확인한다. [제품 설명서 §3.4.2](../manual/DM-TacClaw-시촉각-그리퍼-제품-설명서-V1.0-한국어.pdf)
 - 실기에서는 Desk EE, 툴 하중/무게중심, 작업대와 팔 베이스 좌표, 작업 높이와 간섭을 확인한다. `motion`의 `desk_ee_verified`에 결과를 표시하고 `xyz_min`, `xyz_max` (m), `max_linear_m_s`, `max_angular_rad_s`, `width_min_m`, `width_max_m`, `max_width_m_s`를 실측·시험 조건에 맞게 추가한다. 소프트웨어 폭 변화율과 SDK 하드웨어 속도 설정은 적용 위치가 다르다. 실기 Home은 확인한 NUC 내장 목표에 `home_joints`가 일치할 때 `native_home_enabled`로 활성화한다. Home 관절 궤적에는 정책의 Cartesian 경계가 적용되지 않는다.

@@ -3,6 +3,7 @@
     "host": "192.168.127.10",
     "connect_timeout": 0.5,
     "read_timeout": 0.4,
+    "startup_read_timeout": 4.0,
     "max_skew_ms": 40.0
   },
   "franka": {

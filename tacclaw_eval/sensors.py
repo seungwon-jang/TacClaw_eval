@@ -321,16 +321,17 @@ class SensorHub(_SensorBuffer):
 
     def __init__(self, host="192.168.127.10", *, max_age_ns=250_000_000, max_skew_ns=40_000_000,
                  history_size=24, timing_allowance_ns=10_000_000, connect_timeout=0.5,
-                 read_timeout=0.4, backoff_initial=0.1, backoff_max=2.0, affinity=None,
+                 read_timeout=0.4, startup_read_timeout=4.0, backoff_initial=0.1, backoff_max=2.0, affinity=None,
                  connection_factory=socket.create_connection, clock=monotonic_ns):
         super().__init__(max_age_ns=max_age_ns, max_skew_ns=max_skew_ns, history_size=history_size,
                          timing_allowance_ns=timing_allowance_ns, clock=clock)
         if not all(math.isfinite(value) and value > 0 for value in
-                   (connect_timeout, read_timeout, backoff_initial, backoff_max)) or backoff_max < backoff_initial:
+                   (connect_timeout, read_timeout, startup_read_timeout, backoff_initial, backoff_max)) or backoff_max < backoff_initial:
             raise ValueError("Invalid sensor timeouts or backoff")
         self._host = host
         self._connect_timeout = connect_timeout
         self._read_timeout = read_timeout
+        self._startup_read_timeout = startup_read_timeout
         self._backoff_initial = backoff_initial
         self._backoff_max = backoff_max
         self._affinity = dict(affinity or {})
@@ -356,7 +357,7 @@ class SensorHub(_SensorBuffer):
         with self._lifecycle:
             self._stop.set()
             for thread in self._threads:
-                thread.join(timeout=max(self._connect_timeout, self._read_timeout) + 0.1)
+                thread.join(timeout=max(self._connect_timeout, self._read_timeout, self._startup_read_timeout) + 0.1)
             self._threads = [thread for thread in self._threads if thread.is_alive()]
             self._stopped()
 
@@ -378,11 +379,14 @@ class SensorHub(_SensorBuffer):
                 self._status[stream] = replace(status, state="connecting", detail=detail)
             try:
                 with self._connection_factory((self._host, port), timeout=self._connect_timeout) as connection:
+                    first_frame = True
                     while not self._stop.is_set():
                         started_ns = self._clock()
-                        reader = _FrameRead(connection, self._read_timeout, self._clock)
+                        reader = _FrameRead(connection, self._startup_read_timeout if first_frame else self._read_timeout,
+                                            self._clock)
                         meta, payload = read_sensor_frame(reader)
                         frame = _decode(stream, meta, payload, reader.received_ns)
+                        first_frame = False
                         if not self._stop.is_set() and self._publish(
                             frame, reader.received_ns - started_ns, self._clock() - reader.received_ns,
                             reader.received_ns - reader.first_received_ns,

@@ -58,6 +58,23 @@ class FakeConnection:
 
 
 class SensorHubTest(unittest.TestCase):
+    def test_startup_timeout_does_not_relax_steady_state_timeout(self):
+        connections = {port: FakeConnection() for port in SENSOR_PORTS.values()}
+
+        def connect(address, *, timeout):
+            return connections[address[1]]
+
+        hub = SensorHub(connection_factory=connect, read_timeout=0.15,
+                        startup_read_timeout=0.8, backoff_initial=0.2, backoff_max=0.2)
+        self.addCleanup(hub.close)
+        hub.start()
+        time.sleep(0.25)  # first frame is later than the steady timeout
+        self.assertTrue(all(status.retries == 0 for status in hub.status().values()))
+        for stream, port in SENSOR_PORTS.items():
+            connections[port].input.put(packet(stream, 10, 0))
+        self.wait_for(lambda: all(status.state == "ready" for status in hub.status().values()))
+        self.wait_for(lambda: all(status.retries > 0 for status in hub.status().values()))
+
     def test_tcp_lanes_decode_and_reconnect_independently(self):
         first = {stream: FakeConnection() for stream in SENSOR_PORTS}
         second_right = FakeConnection()
