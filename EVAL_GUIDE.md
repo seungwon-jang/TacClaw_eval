@@ -20,13 +20,13 @@ cd /home/kist/tacclaw_ws/TacClaw_eval
 | --- | --- | --- |
 | `mock` 기본 | 카메라, 양손가락, 팔, 그리퍼, 정책 모두 프로세스 내 모의 객체 | 모의 배포·시작·정지·Home·재연결. 설정에 실제 모델이 들어 있어도 이 모드는 모의 정책을 쓴다. |
 | `observe` | 실제 센서 TCP, 팔 UDP 조회, 그리퍼 SDK의 위치 읽기 | 모션 비활성. 훈련 모델을 설정했다면 Deploy로 정책 서버 계약과 입력을 검증할 수 있다. |
-| `live` + `--enable-motion` | 실제 장치와 명시적으로 설정한 정책·캘리브레이션 | `Start`/`Home`은 화면에서 별도 확인을 받은 뒤 동작한다. 시작할 때 자동 Home이나 그리퍼 초기화가 없다. |
+| `live` + `--enable-motion` | 실제 장치와 명시적으로 설정한 정책·캘리브레이션 | `Start`, `Home arm`, `Home gripper`는 각각 화면에서 확인하고 실행한다. |
 
 ## 화면과 동작
 
 1. 손목 RGB, 왼쪽·오른쪽 손가락 촉각을 확인한다. 한 팔이 장착한 그리퍼의 좌우 패드를 모두 표시한다. 화면의 촉각은 변형장 크기 시각화다. 정책에는 학습 manifest에서 정의한 인코딩을 따로 사용한다. 하단에는 팔 TCP와 관절, 그리퍼 폭과 raw 위치, 각 스트림의 나이·연결·오류·재시도가 표시된다.
 2. 지시문을 넣고 **Deploy**로 정책과 입출력 계약을 준비한다. OpenPI는 정렬된 입력으로 먼저 예열 추론을 수행하고 결과를 폐기한다. **Start**는 세 센서와 두 장치 상태가 유효하고 배포가 완료되면 활성화된다. **Stop** 또는 **F8**은 새로운 목표와 대기 중인 명령을 폐기하고 이미 동작 중인 팔에는 RT HOLD를 요청한다. **Timing & connection details**에서 작업자별 접속 오류와 지연을 자세히 볼 수 있다.
-3. **Home**은 정책이 멈춘 상태에서 팔만 이동시킨다. 새 관절값, 서버 모드와 설정된 목표의 일치를 확인한다. NUC의 네이티브 Home은 일단 접수되면 일반 HOLD로 중단할 수 없다. 그리퍼 SDK도 이미 접수한 운동을 취소하는 API를 제공하지 않는다. 즉시 물리 중단이 필요하면 장비의 정지 수단을 사용한다.
+3. **Home arm**은 정책이 멈춘 상태에서 팔만 이동시킨다. 새 관절값, 서버 모드와 설정된 목표의 일치를 확인한다. **Home gripper**는 압축 SDK로 연결한 그리퍼의 영점을 잡는다. NUC의 네이티브 Home은 일단 접수되면 일반 HOLD로 중단할 수 없다. 그리퍼 SDK도 이미 접수한 운동을 취소하는 API를 제공하지 않는다. 즉시 물리 중단이 필요하면 장비의 정지 수단을 사용한다.
 4. 장치 또는 필수 센서가 끊기면 평가가 정지한다. 연결 작업자는 재시도하며 **Reconnect Franka**와 **Reconnect Gripper**로 해당 장치의 재접속을 요청할 수 있다. 제한 시간을 넘긴 그리퍼 SDK 프로세스는 정리하고, 새 프로세스가 상태부터 확인한다. 기기가 받은 이동 명령을 다시 제출하지 않는다. 상태가 회복돼도 정책은 사용자가 **Start**를 누를 때 다시 시작한다. Franka 반사 정지나 사용자 정지로 NUC 서버가 종료된 경우 Desk/NUC 상태를 확인하고 서버를 복구한 후 **Reconnect Franka**를 누른다.
 
 ## UI에서 체크포인트 선택
@@ -88,9 +88,41 @@ cp -n configs/profiles/franka_tacclaw.example.json configs/local/franka_tacclaw.
 
 - TacClaw 보드 기본 주소는 `192.168.127.10`, PC 직결 주소는 `192.168.127.20/24`다. 기존 보드 스트림의 `50090`·`50091`·`50092`로부터 각각 어안 JPEG·왼쪽 촉각·오른쪽 촉각을 읽는다. 보드 서비스와 PC의 연결은 기존 수신기 문서를 따른다. 첫 프레임에는 `startup_read_timeout` (기본 4초)을 사용하고, 이후 프레임에는 `read_timeout` (기본 0.4초)을 사용한다. 촉각의 기준 프레임 준비가 더 길면 시작 제한시간만 조정한다. [보드 수신기](README.md#설치와-연결-확인)
 - Franka NUC는 기본 `192.168.1.14:50100` RT UDP다. 센서와 팔 상태는 서로 다른 시계다. 보드 `boot_id`와 `exposure_ns`로 센서끼리 정렬한다. 팔 상태는 NUC 시각이 실제로 진행한 패킷만 받아 호스트 단조시계에 수신된 시점으로 비교한다. 현재 지연 추정은 상대 시계와 도착 시각을 기준으로 한다. 처음부터 일정한 네트워크 지연과 실제 하드웨어 캡처 지연은 별도 계측 대상이다.
-- 그리퍼에는 제조사 `dm_lingkong_grip_sdk.LingkongGrip`이 필요하다. 기본 gRPC CAN 주소 `192.168.127.10:55551`과 실제 장치를 확인한다. SDK는 장비 패키지에서 준비한다. 0–1000 raw 위치와 실측 전폭 m의 여러 쌍을 `gripper.width_calibration`에 저장한다. 보정이 없으면 raw 값까지만 표시한다. `grip_init()`은 물리적 영점 탐색이므로 시작이나 재연결에서 호출하지 않는다. 하드웨어의 토크와 속도 설정은 설치된 장비에서 별도로 확인한다. [제품 설명서 §3.4.2](../manual/DM-TacClaw-시촉각-그리퍼-제품-설명서-V1.0-한국어.pdf)
+- 그리퍼의 기본 gRPC CAN 주소는 `192.168.127.10:55551`이다. 압축한 제조사 V2 SDK는 아래 절차로 선택한다. SDK 경로를 생략하면 기존 `dm_lingkong_grip_sdk.LingkongGrip` 환경을 사용한다. 정책에 쓸 그리퍼 폭은 영점 설정 후의 SDK 위치(0–1000)와 실측한 두 손가락 사이 전폭(m)의 쌍을 `gripper.width_calibration`에 저장한다. [제품 설명서 §3.4.2](../manual/DM-TacClaw-시촉각-그리퍼-제품-설명서-V1.0-한국어.pdf)
 - 실기에서는 Desk EE, 툴 하중/무게중심, 작업대와 팔 베이스 좌표, 작업 높이와 간섭을 확인한다. `motion`의 `desk_ee_verified`에 결과를 표시하고 `xyz_min`, `xyz_max` (m), `max_linear_m_s`, `max_angular_rad_s`, `width_min_m`, `width_max_m`, `max_width_m_s`를 실측·시험 조건에 맞게 추가한다. 소프트웨어 폭 변화율과 SDK 하드웨어 속도 설정은 적용 위치가 다르다. 실기 Home은 확인한 NUC 내장 목표에 `home_joints`가 일치할 때 `native_home_enabled`로 활성화한다. Home 관절 궤적에는 정책의 Cartesian 경계가 적용되지 않는다.
-- 보정과 정책 manifest·NPZ 설정을 마친 후 `--mode live --enable-motion --config configs/local/franka_tacclaw.json`으로 화면을 열 수 있다. 이 명령은 장치에 접속한다. 모션은 화면에서 Start 또는 Home을 확인한 뒤 시작한다.
+- 보정과 정책 manifest·NPZ 설정을 마친 후 `--mode live --enable-motion --config configs/local/franka_tacclaw.json`으로 화면을 열 수 있다. 이 명령은 장치에 접속한다. 모션은 화면에서 해당 동작을 확인한 뒤 시작한다.
+
+### 압축 SDK로 그리퍼 제어
+
+Eval PC의 저장소 루트에서 평가용 Python 환경을 활성화한다. 아래는 기존에 전달한 ZIP 기준이다. 이미 풀어 둔 경우 `SDK_DIR`만 해당 위치로 지정한다.
+
+```bash
+git pull --ff-only
+mkdir -p configs/local
+unzip -n ~/Downloads/TacClaw_eval_PC_fdc4c11.zip -d configs/local
+SDK_DIR="$PWD/configs/local/TacClaw_eval_PC_fdc4c11"
+python -m pip install 'grpcio>=1.75.1' 'protobuf>=6.32.1'
+cp -n configs/profiles/franka_tacclaw.example.json configs/local/franka_tacclaw.json
+python -m tacclaw_eval --mode observe --config configs/local/franka_tacclaw.json --gripper-sdk-path "$SDK_DIR"
+```
+
+`SDK_DIR`는 `$SDK_DIR/gripper/__init__.py`가 존재하는 경로다. 같은 경로를 프로필의 `gripper.sdk_path`에 저장해도 된다. 프로필의 상대경로는 JSON 파일 위치를 기준으로 해석한다. 이 SDK는 연결 직후 엔코더 카운트를 제공한다. `observe`에서 개폐 명령은 비활성이다.
+
+실기 프로필에 해당 장비의 Desk EE와 동작 한계를 설정한 후 관측 창을 닫고 실행한다.
+
+```bash
+python -m tacclaw_eval --mode live --enable-motion --config configs/local/franka_tacclaw.json --gripper-sdk-path "$SDK_DIR"
+```
+
+1. 정책 배포 전에 엔코더 카운트가 표시되는지 확인한다. 손가락의 전체 이동 경로를 비우고 **Home gripper**를 선택해 확인한다. SDK는 턱을 닫고 열어 양 끝을 찾고, 토크 설정을 바꾼 뒤 SDK 위치 100으로 이동 명령을 보낸다.
+2. 마지막 목표 100에 대해 새 위치 피드백이 두 번 연속 95–105에 들어오면 화면이 SDK 위치(0–1000)로 바뀐다. 보정표가 이 시작 범위와 정책이 쓸 개폐 범위를 포함하는지 확인한다. 실측 범위 밖에서는 폭을 추정하지 않는다. 실측 폭 보정과 정책이 준비되면 **Deploy → Start**를 사용한다. 정책의 목표 전폭(m)은 보정표로 SDK 목표 위치로 변환되고, 화면의 현재 위치는 모터 피드백에서 읽는다.
+3. 앱을 다시 열거나 그리퍼가 재연결되면 새 SDK 세션에서 엔코더 카운트부터 표시한다. 개폐를 재개하려면 **Home gripper**를 다시 확인한다. **Stop (F8)**은 새 명령을 차단한다. 모터가 이미 수락한 동작은 계속될 수 있다.
+
+장치 없이 같은 SDK로 관측, 영점, 개폐, 재연결 경로를 확인하려면 로컬 모의 CAN 서버 테스트를 실행한다.
+
+```bash
+TACCLAW_TEST_GRIPPER_SDK="$SDK_DIR" python -m unittest tests.test_gripper_sdk_loopback -v
+```
 
 ## 실제 측정 시각 기준 30 Hz 관측 (읽기 전용)
 

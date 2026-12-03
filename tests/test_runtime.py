@@ -3,9 +3,10 @@ from pathlib import Path
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tacclaw_eval.__main__ import _build
+from tacclaw_eval.contracts import GripperState, WorkerStatus
 from tacclaw_eval.devices import DeviceHub, HOME_Q, MockArm, MockGripper, MotionLimits
 from tacclaw_eval.policy import MockPolicy
 from tacclaw_eval.runtime import EvalRuntime, Timing
@@ -23,6 +24,69 @@ def until(predicate, timeout=1.8):
 
 
 class RuntimeTest(unittest.TestCase):
+    def test_gripper_home_is_explicit_live_and_generation_bound(self):
+        devices = Mock()
+        devices.status.return_value = {"gripper": WorkerStatus("ready", generation=3)}
+        devices.states.return_value = (None, GripperState(1, None, -700, "encoder_counts"))
+        devices.can_home_gripper.return_value = True
+        runtime = EvalRuntime(MockSensors(), devices, None, mode="live", motion_allowed=True)
+
+        def process_one():
+            command, prompt, generation = runtime._commands.get_nowait()
+            runtime._operator(command, prompt, 0, None, "", devices.status(), generation)
+
+        for mode, motion, phase in (("mock", True, "idle"), ("observe", True, "idle"),
+                                    ("live", False, "idle"), ("live", True, "homing"),
+                                    ("live", True, "running"), ("live", True, "selecting")):
+            runtime.mode, runtime.motion_allowed, runtime._phase = mode, motion, phase
+            self.assertFalse(runtime.request("home-gripper"))
+        runtime._phase = "idle"
+        self.assertFalse(runtime.request("home-gripper", expected_generation=2))
+        devices.home_gripper.assert_not_called()
+        self.assertTrue(runtime.request("home-gripper", expected_generation=3))
+        # A reconnect after UI confirmation but before worker admission fences the old request.
+        devices.status.return_value = {"gripper": WorkerStatus("ready", generation=4)}
+        devices.home_gripper.side_effect = lambda gen: gen == devices.status()["gripper"].generation
+        process_one()
+        self.assertEqual(runtime._phase, "idle")
+        self.assertTrue(runtime.request("home-gripper", expected_generation=4))
+        process_one()
+        devices.status.return_value = {"gripper": WorkerStatus("referencing", generation=4)}
+        runtime._gripper_home_status()
+        self.assertEqual(runtime._phase, "homing-gripper")
+        for command in ("home-gripper", "start", "home", "select-checkpoint", "recover-gripper"):
+            self.assertFalse(runtime.request(command))
+        devices.status.return_value = {"gripper": WorkerStatus("ready", generation=4)}
+        devices.states.return_value = (None, GripperState(2, None, 250, "sdk_position"))
+        runtime._gripper_home_status()
+        self.assertEqual(runtime._phase, "idle")
+        self.assertIn("referenced", runtime._message)
+        devices.allow_motion.assert_not_called()
+
+    def test_stop_fences_queued_or_accepted_gripper_home_without_retry(self):
+        devices = Mock()
+        devices.status.return_value = {"gripper": WorkerStatus("ready", generation=3)}
+        devices.states.return_value = (None, GripperState(1, None, -700, "encoder_counts"))
+        devices.can_home_gripper.return_value = True
+        runtime = EvalRuntime(MockSensors(), devices, None, mode="live", motion_allowed=True)
+        self.assertTrue(runtime.request("home-gripper"))
+        runtime.request("stop")
+        runtime._stop()
+        self.assertTrue(runtime._commands.empty())
+        devices.home_gripper.assert_not_called()
+        self.assertTrue(runtime.request("home-gripper"))
+        cmd, prompt, generation = runtime._commands.get_nowait()
+        runtime._operator(cmd, prompt, 0, None, "", devices.status(), generation)
+        runtime.request("stop")
+        runtime._stop()
+        self.assertEqual(runtime._phase, "homing-gripper")
+        self.assertIn("may continue", runtime._message)
+        devices.status.return_value = {"gripper": WorkerStatus("backoff", "SDK Home failed", 3)}
+        runtime._gripper_home_status()
+        self.assertEqual(runtime._phase, "fault")
+        self.assertIn("SDK Home failed", runtime._message)
+        devices.home_gripper.assert_called_once_with(3)
+
     def start_runtime(self, *, policy=None, sensors=None, timing=None, **options):
         self.arm, self.gripper = MockArm(), MockGripper()
         limits = MotionLimits((.1, -.4, .02), (.75, .4, .6), .25, .8, 0., .08, .08, HOME_Q)

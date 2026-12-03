@@ -24,7 +24,7 @@ AMBER = "#ffcf8c"
 RED = "#ffa4aa"
 EDGE = "#34485e"
 FLOW_MAX = 1.0
-POLICY_BUSY_PHASES = {"loading", "selecting", "running", "homing"}
+POLICY_BUSY_PHASES = {"loading", "selecting", "running", "homing", "homing-gripper"}
 
 STREAMS = {
     "camera": ("Wrist RGB", "RGB"),
@@ -52,6 +52,12 @@ CONFIRM = {
         "After the controller admits Home, software Stop cannot cancel that move. "
         "Clear the workspace and stay near the hardware stop.",
         "Send native Home",
+    ),
+    "home-gripper": (
+        "Home the real gripper?",
+        "The SDK changes motor torque and moves the jaws closed and open to find their reference. "
+        "Clear the full jaw travel. After the SDK accepts the request, software Stop cannot recall the motion.",
+        "Home gripper",
     ),
 }
 
@@ -89,7 +95,8 @@ def _measurements(view, now_ns):
         gripper_text = "Waiting for measured gripper state"
     else:
         width = "Uncalibrated" if gripper.width_m is None else f"{gripper.width_m * 1_000:.1f} mm"
-        gripper_text = (f"Width {width}  ·  Raw {gripper.raw_position}\n"
+        position = ("Encoder counts" if gripper.position_unit == "encoder_counts" else "SDK position (0–1000)")
+        gripper_text = (f"Width {width}  ·  {position} {gripper.raw_position}\n"
                         f"Updated {_age(now_ns, gripper.received_ns)} ago")
     return arm_text, gripper_text
 
@@ -161,11 +168,13 @@ def _diagnostic_text(view):
 
 def _controls(view, prompt):
     if view is None:
-        return {"deploy": False, "start": False, "stop": True, "home": False,
+        return {"deploy": False, "start": False, "stop": True, "home": False, "home-gripper": False,
                 "recover-arm": False, "recover-gripper": False}
     return {"deploy": view.phase not in POLICY_BUSY_PHASES,
             "start": view.can_start and bool(prompt.strip()), "stop": True,
-            "home": view.can_home, "recover-arm": True, "recover-gripper": True}
+            "home": view.can_home, "home-gripper": view.can_home_gripper,
+            "recover-arm": view.phase not in {"homing", "homing-gripper"},
+            "recover-gripper": view.phase not in {"homing", "homing-gripper"}}
 
 
 def _can_choose_checkpoint(view):
@@ -359,7 +368,8 @@ class _Desktop:
         self.buttons = {}
         for command, name, color, foreground in (
             ("deploy", "Deploy", EDGE, TEXT), ("start", "Start", ACCENT, VIEWPORT),
-            ("stop", "Stop (F8)", RED, VIEWPORT), ("home", "Home", EDGE, TEXT),
+            ("stop", "Stop (F8)", RED, VIEWPORT), ("home", "Home arm", EDGE, TEXT),
+            ("home-gripper", "Home gripper", EDGE, TEXT),
             ("recover-arm", "Reconnect Franka", EDGE, TEXT),
             ("recover-gripper", "Reconnect Gripper", EDGE, TEXT),
         ):
@@ -488,8 +498,9 @@ class _Desktop:
         else:
             self._submit(command, prompt)
 
-    def _submit(self, command, prompt):
-        _text(self.feedback, "" if self.runtime.request(command, prompt) else "Command queue unavailable")
+    def _submit(self, command, prompt, **options):
+        _text(self.feedback, "" if self.runtime.request(command, prompt, **options)
+              else "Command unavailable. Review the current state.")
 
     def _dismiss(self):
         if self.dialog is not None:
@@ -499,6 +510,7 @@ class _Desktop:
     def _confirm(self, command, prompt):
         self._dismiss()
         title, detail, action = CONFIRM[command]
+        generation = self.view.statuses["gripper"].generation if command == "home-gripper" else None
         if command == "start":
             detail += f"\n\nInstruction: {prompt}"
         dialog = self.dialog = tk.Toplevel(self.root, bg=BG, padx=14, pady=10)
@@ -513,13 +525,17 @@ class _Desktop:
         buttons.pack(fill="x")
 
         def confirm():
+            if self.dialog is not dialog:
+                return
             self._dismiss()
-            if _controls(self.view, self.prompt.get())[command] and (
-                command != "start" or prompt == self.prompt.get().strip()
-            ):
-                self._submit(command, prompt)
-            else:
+            if not _controls(self.view, self.prompt.get())[command] or (
+                command == "start" and prompt != self.prompt.get().strip()
+            ) or (command == "home-gripper" and self.view.statuses["gripper"].generation != generation):
                 _text(self.feedback, "Action changed. Review the current state.")
+            elif command == "home-gripper":
+                self._submit(command, prompt, expected_generation=generation)
+            else:
+                self._submit(command, prompt)
 
         _button(buttons, action, confirm, bg=AMBER, fg=VIEWPORT).pack(side="right")
         cancel = _button(buttons, "Cancel", self._dismiss)

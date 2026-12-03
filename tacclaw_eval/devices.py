@@ -33,6 +33,10 @@ class _ArmEpochError(ConnectionError):
     """A reflex counter or the server's clock changed unexpectedly."""
 
 
+class _GripperReferenceError(RuntimeError):
+    """An explicitly requested reference did not yield fresh normalized feedback."""
+
+
 class _MotionError(ValueError):
     """A queued target violates a limit when the worker checks it."""
 
@@ -220,6 +224,8 @@ def _dm_process(driver_factory, address, calibration, requests, replies):
                 result = driver.read()
             elif operation == 'target':
                 result = driver.target(value)
+            elif operation == 'home_gripper':
+                result = driver.home_gripper()
             else:
                 raise ValueError('unknown gripper SDK operation')
             replies.send((True, result))
@@ -241,13 +247,14 @@ class ProcessDMGripper:
     """Serial SDK transport whose child is reaped before reuse or recovery."""
 
     def __init__(self, server_address, calibration=None, *, timeout_s=.5,
-                 startup_timeout_s=3., driver_factory=DMGripper):
-        if any(not isfinite(x) or x <= 0 for x in (timeout_s, startup_timeout_s)):
+                 startup_timeout_s=3., home_timeout_s=15., driver_factory=DMGripper):
+        if any(not isfinite(x) or x <= 0 for x in (timeout_s, startup_timeout_s, home_timeout_s)):
             raise ValueError('gripper IPC deadlines must be finite and positive')
         self._address = server_address
         self._calibration = calibration
         self._timeout_s = timeout_s
         self._startup_timeout_s = startup_timeout_s
+        self._home_timeout_s = home_timeout_s
         self._driver_factory = driver_factory
         self._interrupted = threading.Event()
         self._process = self._requests = self._replies = None
@@ -283,13 +290,13 @@ class ProcessDMGripper:
             child_replies.close()
         self._wait_reply(deadline, 'startup')
 
-    def _request(self, operation, value=None):
+    def _request(self, operation, value=None, timeout_s=None):
         try:
             if self._process is None:
                 self._start()
             if self._interrupted.is_set():
                 raise ConnectionError(f'gripper SDK {operation} interrupted')
-            deadline = time.monotonic() + self._timeout_s
+            deadline = time.monotonic() + (self._timeout_s if timeout_s is None else timeout_s)
             # One small request is outstanding at a time on an empty pipe.
             self._requests.send((operation, value))
             return self._wait_reply(deadline, operation)
@@ -300,6 +307,11 @@ class ProcessDMGripper:
 
     def read(self):
         return self._request('read')
+
+    def home_gripper(self):
+        if self._process is None:
+            raise ConnectionError('referencing requires the current connected gripper')
+        return self._request('home_gripper', timeout_s=self._home_timeout_s)
 
     def quantize(self, width):
         if self._calibration is None:
@@ -470,6 +482,7 @@ class DeviceHub:
         self._home = None
         self._home_uncertain = False
         self._home_outcome = 'idle'
+        self._gripper_reference = None
 
     def start(self):
         with self._lock:
@@ -508,6 +521,8 @@ class DeviceHub:
             result = {}
             for role, worker in self._workers.items():
                 state, detail = worker.state, worker.detail
+                if role == 'gripper' and self._gripper_reference is not None:
+                    state, detail = 'referencing', 'SDK gripper reference pending or in progress'
                 if role == 'arm' and self._home is not None and state == 'ready':
                     state, detail = 'homing', 'Native HOME pending or in progress'
                 if state in ('ready', 'homing') and self._fresh(role, now) is None:
@@ -548,12 +563,36 @@ class DeviceHub:
 
     def _gripper_safe(self, now):
         state = self._fresh('gripper', now)
-        return state is not None and state.width_m is not None
+        return state is not None and state.position_unit == 'sdk_position' and state.width_m is not None
+
+    def _reference_ready(self, now):
+        worker = self._workers['gripper']
+        state = self._fresh('gripper', now)
+        arm = self._fresh('arm', now)
+        return (self._limits is not None and not self._closing and not self._allowed and not self._holding
+                and self._home is None and not self._home_uncertain and self._motion_fault is None
+                and (arm is None or arm.mode != 2) and worker.state == 'ready'
+                and state is not None and state.position_unit == 'encoder_counts')
+
+    def can_home_gripper(self):
+        with self._lock:
+            return self._gripper_reference is None and self._reference_ready(time.monotonic_ns())
+
+    def home_gripper(self, expected_generation=None):
+        with self._lock:
+            worker = self._workers['gripper']
+            if (self._gripper_reference is not None or not self._reference_ready(time.monotonic_ns())
+                    or (expected_generation is not None and expected_generation != worker.generation)):
+                return False
+            self._gripper_reference = (worker.generation, self._motion_epoch)
+            worker.wake.set()
+            return True
 
     def allow_motion(self):
         with self._lock:
             now = time.monotonic_ns()
             if (self._closing or self._holding or self._home is not None or self._home_uncertain
+                    or self._gripper_reference is not None
                     or not self._arm_safe(now) or not self._gripper_safe(now)):
                 return False
             self._allowed = True
@@ -589,6 +628,12 @@ class DeviceHub:
         self._allowed = False
         self._motion_epoch += 1
         self._arm_dispatch_queued_ns = None
+        if self._gripper_reference is not None:
+            gripper = self._workers['gripper']
+            gripper.reset = True
+            if gripper.interrupt_io is not None:
+                gripper.interrupt_io()
+            gripper.wake.set()
         for worker in self._workers.values():
             if worker.pending is not None:
                 worker.metrics.rejected += 1
@@ -624,7 +669,7 @@ class DeviceHub:
     def _enqueue_home(self, deadline_ns):
         with self._lock:
             now = time.monotonic_ns()
-            if (self._closing or self._home is not None or self._home_uncertain
+            if (self._closing or self._home is not None or self._home_uncertain or self._gripper_reference is not None
                     or not self._arm_safe(now) or deadline_ns <= now
                     or not np.allclose(self._limits.home_joints, HOME_Q, rtol=0, atol=1e-6)):
                 return None
@@ -688,13 +733,21 @@ class DeviceHub:
                 raise ValueError('invalid arm state')
             if previous is not None and sample.reflex_count != previous.reflex_count:
                 raise _ArmEpochError('NUC reflex counter changed. Inspect the arm and NUC before recovery')
-        elif sample.width_m is not None and (not isfinite(sample.width_m) or sample.width_m < 0):
-            raise ValueError('invalid gripper width')
+        else:
+            if (sample.position_unit not in ('encoder_counts', 'sdk_position')
+                    or isinstance(sample.raw_position, bool) or not isinstance(sample.raw_position, Integral)
+                    or (sample.position_unit == 'sdk_position' and not 0 <= sample.raw_position <= 1000)
+                    or (sample.position_unit == 'encoder_counts' and sample.width_m is not None)):
+                raise ValueError('invalid gripper position or reference')
+            if sample.width_m is not None and (not isfinite(sample.width_m) or sample.width_m < 0):
+                raise ValueError('invalid gripper width')
         worker.history.append(sample)
         worker.last_sample_ns = sample.received_ns
         worker.state = 'homing' if role == 'arm' and sample.mode == 2 else 'ready'
-        worker.detail = ('Raw position available; width calibration missing'
-                         if role == 'gripper' and sample.width_m is None else '')
+        worker.detail = ''
+        if role == 'gripper' and sample.width_m is None:
+            worker.detail = ('Encoder counts available; SDK gripper reference required' if sample.position_unit == 'encoder_counts'
+                             else 'SDK position available; no measured width calibration at this position')
         worker.retries = 0
 
     def _home_step(self, device, request, now):
@@ -865,8 +918,30 @@ class DeviceHub:
                                     device.hold()
                                 self._holding = self._arm_active = False
                             break
-                    sample = device.read()
+                        reference = self._gripper_reference if role == 'gripper' else None
+                        if reference and (reference != (epoch, self._motion_epoch)
+                                          or not self._reference_ready(time.monotonic_ns())):
+                            raise _GripperReferenceError('gripper reference preconditions changed')
+                    if reference:
+                        # One admitted SDK call runs outside the hub lock. Stop can interrupt its child.
+                        try:
+                            issued = time.monotonic_ns()
+                            if device.home_gripper() is False:
+                                raise RuntimeError('SDK rejected gripper reference')
+                            sample = device.read()
+                            if (sample is None or sample.position_unit != 'sdk_position'
+                                    or sample.received_ns < issued):
+                                raise RuntimeError('missing fresh referenced gripper position')
+                        except Exception as exc:
+                            raise _GripperReferenceError(f'Gripper reference failed: {exc}') from exc
+                    else:
+                        sample = device.read()
                     with self._lock:
+                        if reference:
+                            if worker.reset or self._closing or reference != (worker.generation, self._motion_epoch):
+                                break
+                            worker.history.clear()
+                            self._gripper_reference = None
                         if not self._closing:
                             self._publish(role, sample, worker, epoch)
                             now = time.monotonic_ns()
@@ -886,13 +961,15 @@ class DeviceHub:
             except Exception as exc:
                 with self._lock:
                     worker.retries += 1
-                    worker.state = 'fault' if isinstance(exc, _ArmEpochError) else 'retrying'
+                    worker.state = 'fault' if isinstance(exc, (_ArmEpochError, _GripperReferenceError)) else 'retrying'
                     worker.detail = f'{type(exc).__name__}: {exc}'
             finally:
                 with self._lock:
                     worker.history.clear()
                     worker.interrupt_io = None
-                    self._stop_locked()
+                    # Referencing is exclusive. Passive arm reconnects cannot cancel a gripper-only request.
+                    if self._gripper_reference is None or (role == 'arm' and worker.state == 'fault'):
+                        self._stop_locked()
                     if role == 'arm':
                         self._holding = self._arm_active = False
                         if self._home is not None:
@@ -904,6 +981,8 @@ class DeviceHub:
                     except Exception:
                         pass
             with self._lock:
+                if role == 'gripper':
+                    self._gripper_reference = None
                 retry = worker.retries
                 fault = worker.state == 'fault'
             while fault:

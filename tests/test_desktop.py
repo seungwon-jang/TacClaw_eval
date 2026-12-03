@@ -56,7 +56,7 @@ class DesktopTest(unittest.TestCase):
         working = view(phase="running", can_start=False, can_home=False)
         self.assertEqual(_controls(working, "test"),
                          {"deploy": False, "start": False, "stop": True, "home": False,
-                          "recover-arm": True, "recover-gripper": True})
+                          "home-gripper": False, "recover-arm": True, "recover-gripper": True})
         self.assertTrue(_controls(view(), "test")["start"])
         self.assertFalse(_controls(view(), "  ")["start"])
         self.assertFalse(_controls(view("observe"), "test")["home"])
@@ -194,6 +194,35 @@ class DesktopTest(unittest.TestCase):
         desktop.root.after_cancel.assert_called_once_with("timer")
         desktop.root.destroy.assert_called_once()
 
+    def test_confirm_gripper_home_binds_generation_and_f8_stays_available(self):
+        desktop = self.checkpoint_desktop()
+        desktop.prompt = Mock(get=lambda: "")
+        desktop._submit = Mock()
+        desktop.view = view("live", statuses={"gripper": WorkerStatus("ready", generation=7)},
+                            can_home_gripper=True)
+        callbacks = {}
+
+        def button(_parent, name, callback, **kwargs):
+            callbacks[name] = callback
+            return Mock()
+
+        with (patch("tacclaw_eval.desktop.tk.Toplevel"), patch("tacclaw_eval.desktop.tk.Frame"),
+              patch("tacclaw_eval.desktop._label") as label, patch("tacclaw_eval.desktop._button", side_effect=button)):
+            desktop.act("home-gripper")
+            detail = label.call_args.args[1]
+            self.assertIn("torque", detail)
+            self.assertIn("closed and open", detail)
+            self.assertIn("software Stop", detail)
+            desktop.view = replace(desktop.view, statuses={"gripper": WorkerStatus("ready", generation=8)})
+            callbacks["Home gripper"]()
+            desktop._submit.assert_not_called()
+            desktop.act("home-gripper")
+            callbacks["Home gripper"]()
+            desktop._submit.assert_called_once_with("home-gripper", "", expected_generation=8)
+        allowed = _controls(replace(desktop.view, phase="homing-gripper", can_home_gripper=False,
+                                    can_start=False, can_home=False), "")
+        self.assertEqual([cmd for cmd, enabled in allowed.items() if enabled], ["stop"])
+
     def test_preview_rgb_color_and_fixed_flow_magnitude(self):
         camera = np.zeros((4, 8, 3), dtype=np.uint8)
         camera[..., 0] = 230
@@ -242,6 +271,9 @@ class DesktopTest(unittest.TestCase):
         self.assertIn("99.7%", measured)
         self.assertIn("Mode 2", measured)
         self.assertIn("12.3 mm", opening)
+        self.assertIn("SDK position (0–1000) 35", opening)
+        counts = replace(gripper, width_m=None, raw_position=-8512, position_unit="encoder_counts")
+        self.assertIn("Encoder counts -8512", _measurements(view(gripper=counts), 0)[1])
         self.assertIn("10 ms ago", opening)
         self.assertIn("Uncalibrated", _measurements(view(gripper=replace(gripper, width_m=None)), 0)[1])
         headline, detail = _lane_text("arm", WorkerStatus("backoff", "Timeout", 1, 3, 2), 1_000_003)

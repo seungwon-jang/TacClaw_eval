@@ -52,6 +52,10 @@ class FakeProcessGrip:
         self._block('target')
         self._raw = raw
 
+    def home_gripper(self):
+        self._block('home_gripper')
+        self._raw = 100
+
     def close(self):
         self._block('close')
 
@@ -142,6 +146,89 @@ class DeviceTests(unittest.TestCase):
         self.assertFalse(self.hub.allow_motion())
         self.assertTrue(wait_for(lambda: self.hub.home_outcome() == 'cancelled'))
         self.assertEqual(self.arm.commands, [('home',)])
+
+    def reference_driver(self, *, fail=False, limits=True):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+
+        class ReferenceGrip(MockGripper):
+            referenced = False
+
+            def read(self):
+                if self.referenced:
+                    return GripperState(time.monotonic_ns(), None, 100, 'sdk_position')
+                return GripperState(time.monotonic_ns(), None, -123456, 'encoder_counts')
+
+            def home_gripper(self):
+                calls.append('home_gripper')
+                entered.set()
+                if not release.wait(1) or fail:
+                    raise RuntimeError('test reference failed')
+                self.referenced = True
+
+        self.hub.close()
+        self.hub = DeviceHub(self.arm, ReferenceGrip, self.limits if limits else None,
+                             arm_poll_s=.003, gripper_poll_s=.003)
+        self.addCleanup(self.hub.close)
+        self.start_hub()
+        return entered, release, calls
+
+    def test_explicit_reference_is_exclusive_and_bound_to_gripper_generation(self):
+        entered, release, calls = self.reference_driver()
+        generation = self.hub.status()['gripper'].generation
+        self.assertTrue(self.hub.can_home_gripper())
+        self.assertFalse(self.hub.home_gripper(generation - 1))
+        self.assertTrue(self.hub.home_gripper(generation))
+        self.assertTrue(entered.wait(.5))
+        self.assertEqual(self.hub.status()['gripper'].state, 'referencing')
+        self.assertFalse(self.hub.home_gripper())
+        self.assertFalse(self.hub.allow_motion())
+        self.assertFalse(self.hub.request_home(after(.3)))
+        self.arm.fail()
+        self.assertTrue(wait_for(lambda: self.hub.status()['arm'].retries > 0))
+        self.assertEqual(self.hub.status()['gripper'].state, 'referencing')
+        release.set()
+        self.assertTrue(wait_for(lambda: self.hub.status()['gripper'].state == 'ready'))
+        self.arm.restore()
+        self.assertEqual(self.hub.states()[1].position_unit, 'sdk_position')
+        self.assertFalse(self.hub.can_home_gripper())
+        self.assertFalse(self.hub.allow_motion())  # No measured width.
+        self.assertTrue(self.hub.recover('gripper'))
+        self.assertTrue(wait_for(self.hub.can_home_gripper))
+        self.assertEqual(self.hub.states()[1].position_unit, 'encoder_counts')
+        self.assertFalse(self.hub.home_gripper(generation))
+        self.assertEqual(calls, ['home_gripper'])
+
+    def test_stop_invalidates_in_flight_reference_without_replay(self):
+        entered, release, calls = self.reference_driver()
+        generation = self.hub.status()['gripper'].generation
+        self.assertTrue(self.hub.home_gripper(generation))
+        self.assertTrue(entered.wait(.5))
+        self.hub.stop_motion()
+        self.assertFalse(self.hub.home_gripper())
+        self.assertFalse(self.hub.request_home(after(.3)))
+        release.set()
+        self.assertTrue(wait_for(self.hub.can_home_gripper))
+        self.assertGreater(self.hub.status()['gripper'].generation, generation)
+        self.assertEqual(self.hub.states()[1].position_unit, 'encoder_counts')
+        self.assertEqual(calls, ['home_gripper'])
+        self.assertFalse(self.arm.commands)
+
+    def test_failed_reference_requires_manual_recovery_and_observe_cannot_reference(self):
+        entered, release, calls = self.reference_driver(fail=True)
+        release.set()
+        self.assertTrue(self.hub.home_gripper())
+        self.assertTrue(entered.wait(.5))
+        self.assertTrue(wait_for(lambda: self.hub.status()['gripper'].state == 'fault'))
+        self.assertFalse(self.hub.home_gripper())
+        self.assertTrue(self.hub.recover('gripper'))
+        self.assertTrue(wait_for(self.hub.can_home_gripper))
+        self.assertEqual(calls, ['home_gripper'])
+        _, _, observed_calls = self.reference_driver(limits=False)
+        self.assertFalse(self.hub.can_home_gripper())
+        self.assertFalse(self.hub.home_gripper())
+        self.assertFalse(observed_calls)
 
     def test_command_metrics_report_admission_send_and_expiry(self):
         self.start_hub()
@@ -289,7 +376,7 @@ class DeviceTests(unittest.TestCase):
 
     def test_process_sdk_bounds_start_read_and_target_and_reaps_children(self):
         def driver(blocked, startup=2.):
-            wrapper = ProcessDMGripper(blocked, timeout_s=.1, startup_timeout_s=startup,
+            wrapper = ProcessDMGripper(blocked, timeout_s=.1, startup_timeout_s=startup, home_timeout_s=.15,
                                        driver_factory=FakeProcessGrip)
             self.addCleanup(wrapper.close)
             return wrapper
@@ -302,8 +389,16 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual(blocked_target.read().raw_position, 500)
         with self.assertRaisesRegex(TimeoutError, 'target'):
             blocked_target.target(700)
+        blocked_home = driver('home_gripper')
+        with self.assertRaisesRegex(ConnectionError, 'connected gripper'):
+            blocked_home.home_gripper()
+        self.assertEqual(blocked_home.read().raw_position, 500)
+        with self.assertRaisesRegex(TimeoutError, 'home_gripper'):
+            blocked_home.home_gripper()
         replacement = driver('close')
         self.assertEqual(replacement.read().raw_position, 500)
+        replacement.home_gripper()
+        self.assertEqual(replacement.read().raw_position, 100)
         replacement.target(600)
         self.assertEqual(replacement.read().raw_position, 600)
         replacement.close()

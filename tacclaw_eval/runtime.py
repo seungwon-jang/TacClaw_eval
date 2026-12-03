@@ -44,6 +44,7 @@ class RuntimeView:
     checkpoint: str = ""
     can_choose_checkpoint: bool = False
     checkpoint_note: str = ""
+    can_home_gripper: bool = False
 
 
 class EvalRuntime:
@@ -75,6 +76,7 @@ class EvalRuntime:
         self._rollout_started_ns = 0
         self._next_request_ns = 0
         self._home_deadline_ns = None
+        self._gripper_home_generation = None
         self._commands = Queue(maxsize=8)
         self._jobs = Queue(maxsize=1)
         self._results = Queue(maxsize=1)
@@ -103,7 +105,7 @@ class EvalRuntime:
         self._worker = Thread(target=self._main, name="TacClaw scheduler", daemon=True)
         self._worker.start()
 
-    def request(self, command, prompt=""):
+    def request(self, command, prompt="", *, expected_generation=None):
         """Queue operator intent. Stop bypasses the ordinary command queue."""
         if self._closed.is_set():
             return False
@@ -112,9 +114,17 @@ class EvalRuntime:
             # Fence already queued device work before returning to the caller.
             with self._interlock:
                 self.devices.stop_motion()
-        elif command in {"deploy", "start", "home", "recover-arm", "recover-gripper", "select-checkpoint"}:
+        elif command in {"deploy", "start", "home", "home-gripper", "recover-arm", "recover-gripper", "select-checkpoint"}:
+            if self._phase == "homing-gripper" or self._stop_request.is_set():
+                return False
+            if command == "home-gripper":
+                status = self.devices.status().get("gripper")
+                if (status is None or status.state != "ready" or not self._can_home_gripper(self._phase)
+                        or (expected_generation is not None and expected_generation != status.generation)):
+                    return False
+                expected_generation = status.generation
             try:
-                self._commands.put_nowait((command, prompt.strip()))
+                self._commands.put_nowait((command, prompt.strip(), expected_generation))
             except Full:
                 return False
         else:
@@ -126,6 +136,11 @@ class EvalRuntime:
         if self._checkpoint_factory is None or not str(path).strip():
             return False
         return self.request("select-checkpoint", str(path))
+
+    def _can_home_gripper(self, phase):
+        return (self.mode == "live" and self.motion_allowed and phase in {"idle", "ready", "fault"}
+                and not self._in_flight and not self._stop_request.is_set() and not self._closed.is_set()
+                and self.devices.can_home_gripper())
 
     def close(self):
         self._closed.set()
@@ -174,7 +189,7 @@ class EvalRuntime:
                   and phase in {"idle", "ready", "fault"})
         return RuntimeView(self.mode, phase, message, ready, self.motion_allowed, can_start, can_home,
                            self.sensors.latest() if include_frames else {}, statuses, arm, gripper, counts,
-                           checkpoint, choose, self._checkpoint_note)
+                           checkpoint, choose, self._checkpoint_note, self._can_home_gripper(phase))
 
     def _set_phase(self, phase, message):
         with self._view_lock:
@@ -218,6 +233,8 @@ class EvalRuntime:
         self._invalidate()
         if self._phase == "homing":
             self._set_phase("homing", "Stop requested. Native RT Home can continue. Check Desk.")
+        elif self._phase == "homing-gripper":
+            self._set_phase("homing-gripper", "Stop requested. An accepted SDK gripper Home may continue.")
         else:
             self._set_phase("ready" if self._policy_ready else "idle", "Stopped")
         self._stop_request.clear()
@@ -235,6 +252,8 @@ class EvalRuntime:
         arm, gripper = self.devices.nearby(bundle.sample_ns)
         if arm is None or gripper is None:
             return None, "Waiting for paired Franka and gripper state"
+        if gripper.position_unit != "sdk_position":
+            return None, "Gripper encoder counts need an explicit gripper Home"
         if gripper.width_m is None:
             return None, "Measured gripper width calibration is required"
         skew = max(abs(arm.received_ns - bundle.sample_ns), abs(gripper.received_ns - bundle.sample_ns))
@@ -261,7 +280,7 @@ class EvalRuntime:
                 0 <= policy.first_action_offset_ticks / policy.control_hz < self.timing.max_result_age_s):
             raise ValueError("Policy timing is incompatible with the command age budget")
 
-    def _operator(self, command, prompt, now, observation, reason, statuses):
+    def _operator(self, command, prompt, now, observation, reason, statuses, expected_generation=None):
         if command == "select-checkpoint":
             if (self._checkpoint_factory is not None and not self._in_flight
                     and self._phase in {"idle", "ready", "fault"}):
@@ -271,6 +290,8 @@ class EvalRuntime:
                 self._job("select", prompt)
                 self._set_phase("selecting", "Checking the selected checkpoint directory")
         elif command.startswith("recover-"):
+            if self._phase == "homing-gripper":
+                return
             if self._phase == "homing":
                 self._set_phase("homing", "Wait for Home completion or check Desk before reconnecting")
                 return
@@ -313,6 +334,12 @@ class EvalRuntime:
                     self._set_phase("homing", "Waiting for fresh joint convergence")
                 else:
                     self._fault("Home rejected by arm interlock")
+        elif command == "home-gripper" and self._can_home_gripper(self._phase):
+            if self._motion_call(self.devices.home_gripper, expected_generation):
+                self._gripper_home_generation = expected_generation
+                self._set_phase("homing-gripper", "Gripper Home accepted. Waiting for referenced SDK position.")
+            else:
+                self._set_phase(self._phase, "Gripper state changed. Review and confirm Home again.")
 
     def _consume_result(self, now):
         try:
@@ -428,6 +455,18 @@ class EvalRuntime:
             message = "Home reached" if outcome == "succeeded" else "Home cancelled or ended after Stop"
             self._set_phase("ready" if self._policy_ready else "idle", message)
 
+    def _gripper_home_status(self):
+        status = self.devices.status()["gripper"]
+        if status.state == "referencing":
+            return
+        _, state = self.devices.states()
+        if (status.generation == self._gripper_home_generation and status.state == "ready"
+                and state is not None and state.position_unit == "sdk_position"):
+            self._set_phase("ready" if self._policy_ready else "idle", "Gripper Home reached. SDK position is referenced.")
+        else:
+            self._fault(f"Gripper Home ended without a confirmed reference. {status.detail or status.state}")
+        self._gripper_home_generation = None
+
     def _main(self):
         try:
             pin_current_thread(self.scheduler_cpus)
@@ -440,11 +479,11 @@ class EvalRuntime:
                 with self._view_lock:
                     self._probe = observation
                 try:
-                    command, prompt = self._commands.get_nowait()
+                    command, prompt, expected_generation = self._commands.get_nowait()
                 except Empty:
                     pass
                 else:
-                    self._operator(command, prompt, now, observation, reason, statuses)
+                    self._operator(command, prompt, now, observation, reason, statuses, expected_generation)
                     # A newly accepted Start uses the new prompt from the next tick.
                     observation = None
                 self._consume_result(now)
@@ -459,6 +498,8 @@ class EvalRuntime:
                     self._fault(reason)
                 elif self._phase == "homing":
                     self._home_status(now, self.devices.status())
+                elif self._phase == "homing-gripper":
+                    self._gripper_home_status()
                 delay = self.timing.scheduler_poll_s
                 if self._predicted:
                     until_due = (self._predicted[0][0] - time.monotonic_ns()) / NS

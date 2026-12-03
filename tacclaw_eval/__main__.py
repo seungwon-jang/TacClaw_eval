@@ -1,6 +1,7 @@
 """Launch the TacClaw evaluation console or its socket-free mock benchmark."""
 
 import argparse
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -13,8 +14,9 @@ for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
 import cv2
 
 from .checkpoints import CheckpointDirectory, LocalOpenPiPolicy
-from .devices import (HOME_Q, DeviceHub, FrankaUDP, MockArm, MockGripper, MotionLimits,
+from .devices import (HOME_Q, DMGripper, DeviceHub, FrankaUDP, MockArm, MockGripper, MotionLimits,
                       ProcessDMGripper, WidthCalibration)
+from .packed_gripper import PackedGripper
 from .policy import MockPolicy, OpenPiPolicy, PolicyManifest
 from .runtime import EvalRuntime, Timing
 from .sensors import MockSensors, SensorHub
@@ -113,9 +115,18 @@ def _build(mode, enable_motion, config, base):
                                 max_transport_delay_s=arm_config.get("max_transport_delay_s", .05))
         pairs = gripper_config.get("width_calibration")
         calibration = WidthCalibration(tuple(pairs)) if pairs is not None else None
-        gripper = lambda: ProcessDMGripper(gripper_config.get("server_address", "192.168.127.10:55551"),
-                                           calibration, timeout_s=gripper_config.get("timeout_s", .5),
-                                           startup_timeout_s=gripper_config.get("startup_timeout_s", 3.0))
+        driver = DMGripper
+        sdk_path = gripper_config.get("sdk_path")
+        if sdk_path is not None:
+            if not isinstance(sdk_path, str) or not sdk_path.strip():
+                raise ValueError("gripper.sdk_path must name the directory containing gripper/")
+            package_root = (base / Path(sdk_path).expanduser()).resolve()
+            if not (package_root / "gripper" / "__init__.py").is_file():
+                raise ValueError(f"Missing gripper/__init__.py under {package_root}")
+            driver = partial(PackedGripper, sdk_path=package_root, allow_home=mode == "live" and enable_motion)
+        gripper = partial(ProcessDMGripper, gripper_config.get("server_address", "192.168.127.10:55551"),
+                          calibration, timeout_s=gripper_config.get("timeout_s", .5),
+                          startup_timeout_s=gripper_config.get("startup_timeout_s", 3.0), driver_factory=driver)
         if enable_motion:
             motion = dict(config.get("motion", {}))
             if motion.pop("desk_ee_verified", None) is not True:
@@ -172,6 +183,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("mock", "observe", "live"), default="mock")
     parser.add_argument("--config", type=Path, help="local JSON hardware, policy and timing profile")
+    parser.add_argument("--gripper-sdk-path", type=Path,
+                        help="select the unpacked gripper.Gripper SDK directory (parent of gripper/)")
     parser.add_argument("--enable-motion", action="store_true", help="allow confirmed UI motion in live mode")
     parser.add_argument("--headless", action="store_true", help="print a timing report without a display")
     parser.add_argument("--seconds", type=float, default=3.0, help="duration for headless mode")
@@ -183,6 +196,8 @@ def main(argv=None):
         parser.error("provide a positive finite duration and a nonempty prompt")
     try:
         config, base = _read_config(args.config)
+        if args.gripper_sdk_path is not None:
+            config.setdefault("gripper", {})["sdk_path"] = str(args.gripper_sdk_path.expanduser().resolve())
         runtime = _build(args.mode, args.enable_motion, config, base)
         ui_hz = config.get("ui_hz", 12)
         if not isinstance(ui_hz, (float, int)) or not 1 <= ui_hz <= 30:

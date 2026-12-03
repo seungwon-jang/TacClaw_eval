@@ -56,6 +56,7 @@ class GripperState:
     received_ns: int
     width_m: float | None
     raw_position: int
+    position_unit: str = "sdk_position"  # 0–1000 after referencing, or signed encoder_counts.
 
 
 @dataclass(frozen=True, slots=True)
