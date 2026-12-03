@@ -1,0 +1,14 @@
+{
+  "calibration_id": "0004-left-synthetic-roundtrip-only-v1",
+  "verified": false,
+  "hand": "left",
+  "reference_id": "dfd539b76d8500db3cbe8b57f3f29730ce3c2967c2dfbcc26bad7ecf1a666d3a",
+  "T_franka_base_from_world": [[0,-1,0,0.4],[1,0,0,0],[0,0,1,0.25],[0,0,0,1]],
+  "T_vendorbase_from_ee": [[1,0,0,0.01],[0,0,-1,0],[0,1,0,0.03],[0,0,0,1]],
+  "encoder_rad": [-0.51, 0.01],
+  "width_m": [0.08, 0.005],
+  "pads": {
+    "left": {"serial": "X2634410991", "planes": [2,0], "zero": [30000,30000], "gain": [0.001,0.001]},
+    "right": {"serial": "X2634410976", "planes": [2,0], "zero": [30000,30000], "gain": [0.001,0.001]}
+  }
+}

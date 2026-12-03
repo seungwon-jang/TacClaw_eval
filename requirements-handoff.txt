@@ -1,0 +1,4 @@
+# Pair with TacClaw_preprocess/requirements-reader.txt from commit 793d419.
+# Install in a separate dataset environment from the hardware SDK.
+opencv-python-headless==4.12.0.88
+scipy==1.15.3

@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import numpy as np
 
 from .contracts import Action, Observation
+from .poses import matrix_to_pose6, pose6_to_matrix
 
 
 ROLES = ("camera", "left", "right")
@@ -21,6 +22,7 @@ MODEL_SLOTS = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
 POSE_FIELDS = ("x", "y", "z", "rx", "ry", "rz", "width")
 POSE_UNITS = ("m", "m", "m", "rad", "rad", "rad", "m")
 INTERPOLATIONS = {"nearest": 0, "linear": 1, "area": 3}
+HANDOFF_FLOW = "handoff_q1000_deadzone20_v1"
 
 
 def _fields(value, required, label):
@@ -81,6 +83,7 @@ class _ImageSpec:
     source_units: str | None
     component_scale: tuple[float, float] | None
     magnitude_scale: float | None
+    canonicalization: str | None = None
 
     @classmethod
     def parse(cls, data, role, slot):
@@ -90,6 +93,8 @@ class _ImageSpec:
         color = {"source_color", "output_color"}
         tactile = {"source_quantity", "source_dtype", "source_layout", "source_units", "axes",
                    "reference", "encoding", "component_scale", "magnitude_scale"}
+        if isinstance(data, dict) and "canonicalization" in data:
+            tactile.add("canonicalization")
         _fields(data, shared | (color if role == "camera" else tactile), label)
         key = _string(data["key"], f"{label}.key")
         _match(data["model_slot"], slot, f"{label}.model_slot")
@@ -117,6 +122,9 @@ class _ImageSpec:
         units = _string(data["source_units"], f"{label}.source_units")
         if units not in ("mm", "pixel", "sensor_unit"):
             raise ValueError(f"unsupported {label}.source_units: {units}")
+        if "canonicalization" in data:
+            _match(data["canonicalization"], HANDOFF_FLOW, f"{label}.canonicalization")
+            _match(units, "mm", f"{label}.source_units")
         _string(data["reference"], f"{label}.reference")
         scales = data["component_scale"]
         if not isinstance(scales, list) or len(scales) != 2:
@@ -125,6 +133,7 @@ class _ImageSpec:
             key, source_hw, crop, output_hw, interpolation, units,
             tuple(_positive(value, f"{label}.component_scale") for value in scales),
             _positive(data["magnitude_scale"], f"{label}.magnitude_scale"),
+            data.get("canonicalization"),
         )
 
 
@@ -144,6 +153,7 @@ class PolicyManifest:
     state_key: str
     prompt_key: str
     action_key: str
+    action_mode: str
     images: tuple[_ImageSpec, ...]
     action_min: tuple[float, ...]
     action_max: tuple[float, ...]
@@ -182,14 +192,18 @@ class PolicyManifest:
         _fields(action, pose_fields | {
             "mode", "horizon", "exec_horizon", "first_step_offset_ticks", "min", "max",
         }, "action")
+        action_mode = _string(action["mode"], "action.mode")
+        if action_mode not in ("absolute", "delta_ee_pose"):
+            raise ValueError(f"unsupported action.mode: {action_mode}")
         for label, spec in (("state", state), ("action", action)):
             _match(spec["dtype"], "float32", f"{label}.dtype")
             _match(spec["order"], list(POSE_FIELDS), f"{label}.order")
             _match(spec["units"], list(POSE_UNITS), f"{label}.units")
-            _match(spec["frame"], "franka_base_O_T_EE", f"{label}.frame")
             _match(spec["rotation"], "principal_rotvec", f"{label}.rotation")
             _match(spec["width_semantics"], "total_pad_opening", f"{label}.width_semantics")
-        _match(action["mode"], "absolute", "action.mode")
+        _match(state["frame"], "franka_base_O_T_EE", "state.frame")
+        action_frame = "observation_EE" if action_mode == "delta_ee_pose" else "franka_base_O_T_EE"
+        _match(action["frame"], action_frame, "action.frame")
         horizon, execution = _dimensions(
             [action["horizon"], action["exec_horizon"]], 2, "action horizons", maximum=1024,
         )
@@ -197,7 +211,7 @@ class PolicyManifest:
             raise ValueError("action.exec_horizon exceeds action.horizon")
         (offset,) = _dimensions(
             [action["first_step_offset_ticks"]], 1, "action.first_step_offset_ticks",
-            minimum=0, maximum=1024,
+            minimum=1 if action_mode == "delta_ee_pose" else 0, maximum=1024,
         )
         action_min = _vector(action["min"], "action.min")
         action_max = _vector(action["max"], "action.max")
@@ -228,7 +242,7 @@ class PolicyManifest:
         return cls(
             model, version, data["example_only"], fingerprint,
             _positive(data["control_hz"], "control_hz"), horizon, execution, offset, *input_keys,
-            _string(action["key"], "action.key"), images,
+            _string(action["key"], "action.key"), action_mode, images,
             tuple(float(value) for value in action_min), tuple(float(value) for value in action_max),
             float(atol),
         )
@@ -251,6 +265,14 @@ def _unique_object(pairs):
     return data
 
 
+def _handoff_flow(image):
+    """Quantize nominal SDK mm with ties to even, then apply the MOV vector deadzone."""
+    codes = np.rint(np.clip(image, -2.0, 3.0) * np.float32(1000)).astype(np.int32)
+    below = codes[..., 0] ** 2 + codes[..., 1] ** 2 < 20 ** 2
+    codes[below] = 0
+    return codes.astype(np.float64) / 1000
+
+
 def _encode_image(spec, role, raw):
     dtype, channels = (np.uint8, 3) if role == "camera" else (np.float32, 2)
     if (
@@ -264,7 +286,7 @@ def _encode_image(spec, role, raw):
     image = raw[y:y + height, x:x + width]
     if role != "camera":
         # Round ties to even. Encode physical values with fixed training scales before resizing.
-        flow = image.astype(np.float64)
+        flow = _handoff_flow(image) if spec.canonicalization == HANDOFF_FLOW else image.astype(np.float64)
         with np.errstate(over="ignore"):
             xy = (np.clip(flow / spec.component_scale, -1.0, 1.0) + 1.0) * 127.5
             norm = np.hypot(flow[..., 0], flow[..., 1])
@@ -321,7 +343,7 @@ def preprocess_observation(manifest: PolicyManifest, observation: Observation) -
     )
 
 
-def decode_actions(manifest: PolicyManifest, response) -> tuple[Action, ...]:
+def decode_actions(manifest: PolicyManifest, response, observation_pose6=None) -> tuple[Action, ...]:
     if not isinstance(response, Mapping) or manifest.action_key not in response:
         raise ValueError(f"OpenPI response is missing {manifest.action_key!r}")
     values = response[manifest.action_key]
@@ -337,9 +359,17 @@ def decode_actions(manifest: PolicyManifest, response) -> tuple[Action, ...]:
     rotation = values[:, 3:6].astype(np.float64)
     if np.any(np.linalg.norm(rotation, axis=1) > np.pi + 1e-6):
         raise ValueError("OpenPI actions exceed the principal rotation-vector magnitude")
+    rows = values[:manifest.exec_horizon]
+    if manifest.action_mode == "delta_ee_pose":
+        # Every prediction in a chunk uses the EE pose from the same inference request.
+        anchor = pose6_to_matrix(observation_pose6)
+        return tuple(
+            Action(tuple(matrix_to_pose6(anchor @ pose6_to_matrix(row[:6]))), float(row[6]))
+            for row in rows
+        )
     return tuple(
         Action(tuple(float(value) for value in row[:6]), float(row[6]))
-        for row in values[:manifest.exec_horizon]
+        for row in rows
     )
 
 
@@ -606,7 +636,7 @@ class OpenPiPolicy:
                 response = self._transport.infer(payload)
             else:
                 response = self._transport.infer(payload, timeout_s=timeout_s)
-            return decode_actions(self._manifest, response)
+            return decode_actions(self._manifest, response, observation.arm.pose6)
         except Exception:
             self.close()
             raise

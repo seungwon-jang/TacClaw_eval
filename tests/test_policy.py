@@ -11,14 +11,17 @@ import numpy as np
 
 from tacclaw_eval.contracts import ArmState, Frame, GripperState, Observation, SensorBundle
 from tacclaw_eval.policy import (
+    HANDOFF_FLOW,
     MockPolicy,
     OpenPiPolicy,
     PolicyManifest,
     _OpenPiTransport,
+    _handoff_flow,
     decode_actions,
     preprocess_observation,
     verify_parity_fixture,
 )
+from tacclaw_eval.poses import encode_delta_action, matrix_to_pose6, pose6_to_matrix
 
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "configs/policies/openpi/single_arm_flow_v1.example.json"
@@ -61,6 +64,37 @@ def response():
 
 
 class PolicyTests(unittest.TestCase):
+    def test_handoff_vector_filter_threshold_rounding_saturation_and_idempotence(self):
+        raw = np.array([[(.011, .016), (.012, .016), (.015, -.015), (.01949, 0.),
+                         (.0195, 0.), (.0205, -.0215), (-.0205, .0215), (-8., 10.)]], np.float32)
+        expected = np.array([[(0., 0.), (.012, .016), (.015, -.015), (0., 0.),
+                              (.020, 0.), (.020, -.022), (-.020, .022), (-2., 3.)]])
+        actual = _handoff_flow(raw)
+        np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(_handoff_flow(actual.astype(np.float32)), actual)
+
+    def test_handoff_filter_is_bound_to_nominal_mm_and_manifest(self):
+        source = settings()
+        legacy = PolicyManifest.from_dict(source)
+        source["images"]["left"]["canonicalization"] = HANDOFF_FLOW
+        with self.assertRaisesRegex(ValueError, "source_units"):
+            PolicyManifest.from_dict(source)
+        source["images"]["left"]["source_units"] = "mm"
+        chosen = PolicyManifest.from_dict(source)
+        source["images"]["left"]["canonicalization"] = "unknown"
+        with self.assertRaisesRegex(ValueError, "canonicalization"):
+            PolicyManifest.from_dict(source)
+        obs = observation()
+        frames = dict(obs.sensors.frames)
+        frames["left"] = replace(frames["left"], data=np.full_like(frames["left"].data, .01))
+        obs = replace(obs, sensors=replace(obs.sensors, frames=frames))
+        old = preprocess_observation(legacy, obs)["images"]
+        new = preprocess_observation(chosen, obs)["images"]
+        self.assertNotEqual(legacy.contract_sha256, chosen.contract_sha256)
+        np.testing.assert_array_equal(old["left_pad"], [[[129, 129, 2]]])
+        np.testing.assert_array_equal(new["left_pad"], [[[128, 128, 0]]])
+        np.testing.assert_array_equal(old["right_pad"], new["right_pad"])
+
     def test_preprocessing_order_layout_units_and_tactile_influence(self):
         manifest = PolicyManifest.from_dict(settings())
         obs = observation()
@@ -152,6 +186,54 @@ class PolicyTests(unittest.TestCase):
         del source["action"]["first_step_offset_ticks"]
         with self.assertRaisesRegex(ValueError, "first_step_offset_ticks"):
             PolicyManifest.from_dict(source)
+
+    def test_delta_targets_recover_future_ee_in_the_request_frame(self):
+        source = settings()
+        source["example_only"] = False
+        source["action"].update(mode="delta_ee_pose", frame="observation_EE", horizon=2,
+                                min=[-0.2] * 3 + [-3.15] * 3 + [0.0],
+                                max=[0.2] * 3 + [3.15] * 3 + [0.1])
+        manifest = PolicyManifest.from_dict(source)
+        anchor = np.array([[0., -1., 0., .4], [1., 0., 0., .1],
+                           [0., 0., 1., .35], [0., 0., 0., 1.]])
+        future = [
+            np.array([[0., 0., 1., .4], [1., 0., 0., .12],
+                      [0., 1., 0., .35], [0., 0., 0., 1.]]),
+            np.array([[0., -1., 0., .37], [0., 0., -1., .1],
+                      [1., 0., 0., .35], [0., 0., 0., 1.]]),
+        ]
+        widths = [.032, .041]
+        labels = np.stack([encode_delta_action(anchor, target, width)
+                           for target, width in zip(future, widths)])
+        np.testing.assert_allclose(labels, [[.02, 0., 0., np.pi / 2, 0., 0., .032],
+                                            [0., .03, 0., 0., -np.pi / 2, 0., .041]], atol=1e-7)
+        moved_base = np.array([[1., 0., 0., .13], [0., 0., -1., -.18],
+                               [0., 1., 0., .28], [0., 0., 0., 1.]])
+        obs = observation()
+        obs = replace(obs, arm=replace(obs.arm, pose6=tuple(matrix_to_pose6(moved_base @ anchor))))
+        with patch("tacclaw_eval.policy._OpenPiTransport") as connector:
+            wire = connector.return_value
+            wire.prepare.return_value = {"tacclaw_eval": manifest.server_metadata()}
+            wire.infer.return_value = {"actions": labels}
+            policy = OpenPiPolicy(manifest, "ws://example:8000", require_parity=False)
+            policy.prepare()
+            actions = policy.infer(obs)
+            policy.close()
+            np.testing.assert_allclose(wire.infer.call_args.args[0]["state"][:6], obs.arm.pose6)
+        for action, expected, width in zip(actions, future, widths):
+            np.testing.assert_allclose(pose6_to_matrix(action.pose6), moved_base @ expected, atol=1e-7)
+            self.assertAlmostEqual(action.width_m, width)
+
+        with self.assertRaisesRegex(ValueError, "pose6"):
+            decode_actions(manifest, {"actions": labels})
+        source["action"]["frame"] = "franka_base_O_T_EE"
+        with self.assertRaisesRegex(ValueError, "action.frame"):
+            PolicyManifest.from_dict(source)
+        source["action"].update(frame="observation_EE", first_step_offset_ticks=0)
+        with self.assertRaisesRegex(ValueError, "first_step_offset_ticks"):
+            PolicyManifest.from_dict(source)
+        with self.assertRaisesRegex(ValueError, "SE\\(3\\)"):
+            encode_delta_action(anchor, np.diag([-1, 1, 1, 1]), 0.04)
 
     def test_mock_changes_with_each_modality_and_prompt(self):
         policy = MockPolicy()

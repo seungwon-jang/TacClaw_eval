@@ -1,0 +1,11 @@
+{
+  "episode": "episode_20261201_0004",
+  "data_uuid": "5ae5367a-7e2f-4467-8ef5-50452a2b49a7",
+  "fps": 30,
+  "boundary": "inclusive_frame_index",
+  "source": "manual review of the two exported wrist videos",
+  "segments": [
+    {"hand": "left", "frame_range": [20,125], "prompt": "Pick up the yellow mug from the table."},
+    {"hand": "right", "frame_range": [270,424], "prompt": "Hang the held yellow mug on the wooden peg and release it."}
+  ]
+}
